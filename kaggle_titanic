@@ -1,0 +1,164 @@
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import re, warnings
+warnings.filterwarnings('ignore')
+
+from sklearn.model_selection import train_test_split, StratifiedKFold
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
+from sklearn.ensemble import RandomForestClassifier
+
+# ================================================================
+# 1. データ読み込み
+# ================================================================
+path = '/content/drive/MyDrive/Colab Notebooks/GCI 2025 Summer/02.コンペ1（5 20公開済）'
+
+df       = pd.read_csv(f'{path}/data/train.csv')
+df_test  = pd.read_csv(f'{path}/data/test.csv')
+
+print('訓練データ:', df.shape, ' |  テストデータ:', df_test.shape)
+
+# ================================================================
+# 2. 特徴量エンジニアリング & 前処理
+# ================================================================
+def feature_engineer(df):
+    df = df.copy()
+
+    # ---------------- Title 抽出 ----------------
+    df['Title'] = df['Name'].str.extract(r',\s*([^\.]+)\.')
+    rare_map = {
+        'Mlle':'Miss', 'Ms':'Miss', 'Lady':'Miss',
+        'Mme':'Mrs', 'Dona':'Mrs',
+        'Capt':'Officer','Col':'Officer','Major':'Officer','Dr':'Officer','Rev':'Officer',
+        'Sir':'Royal','Don':'Royal','Jonkheer':'Royal','Countess':'Royal'
+    }
+    df['Title'] = df['Title'].replace(rare_map)
+
+    # ---------------- Family -------------------
+    df['FamilySize'] = df['SibSp'] + df['Parch'] + 1
+    df['IsAlone']    = (df['FamilySize'] == 1).astype(int)
+
+    # ---------------- Ticket -------------------
+    df['TicketPrefix'] = df['Ticket'].apply(lambda x: re.split('[\.\/\s]', str(x))[0])
+
+    # ---------------- Cabin --------------------
+    df['CabinMissing'] = df['Cabin'].isna().astype(int)
+    df['CabinDeck']    = df['Cabin'].str[0].fillna('U')
+
+    # ---------------- Age / Fare 補完 ----------
+    # Age: Title × Pclass 中央値、Fare: Pclass × embarked 中央値
+    df['Age'] = df['Age'].fillna(
+        df.groupby(['Title','Pclass'])['Age'].transform('median')
+    )
+    df['Fare'] = df['Fare'].fillna(
+        df.groupby(['Pclass','Embarked'])['Fare'].transform('median')
+    )
+
+    # ---------------- 性別を 0/1 ---------------
+    df['Sex'] = df['Sex'].map({'male':0, 'female':1})
+
+    # ---------------- 不要列削除 ---------------
+    df = df.drop(columns=['PassengerId','Name','Ticket','Cabin'])
+
+    return df
+
+# train + test を連結ダミー化 → 分割
+full = pd.concat([df, df_test], sort=False).reset_index(drop=True)
+full_fe = feature_engineer(full)
+
+# One-Hot エンコードする列
+cat_cols = ['Embarked', 'Title', 'TicketPrefix', 'CabinDeck']
+num_cols = [c for c in full_fe.columns
+            if c not in cat_cols + ['Perished']]
+
+# One-Hot（疎行列にせず DataFrame として返す sparse=False）
+full_fe = pd.get_dummies(full_fe, columns=cat_cols, drop_first=False)
+
+# 再度列を分割
+df_fe      = full_fe.iloc[:len(df)].copy()
+df_test_fe = full_fe.iloc[len(df):].copy()
+
+# ================================================================
+# 3. 説明変数 / 目的変数
+# ================================================================
+X = df_fe.drop(columns=['Perished'])
+y = df_fe['Perished']
+X_test_final = df_test_fe.drop(columns=['Perished'])
+
+print('最終特徴量数:', X.shape[1])
+
+# ================================================================
+# 4. パイプライン（標準化 + ロジスティック回帰）
+# ================================================================
+num_cols_final = X.select_dtypes('number').columns.tolist()
+
+pipeline = Pipeline([
+    ('scale', ColumnTransformer(
+        [('num', StandardScaler(), num_cols_final)],
+        remainder='passthrough', sparse_threshold=0)),
+    ('clf', LogisticRegression(max_iter=1000, random_state=42))
+])
+
+# ------------------------------------------------
+# 4-1  ホールドアウト 8:2 で精度確認
+# ------------------------------------------------
+X_tr, X_val, y_tr, y_val = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42)
+
+pipeline.fit(X_tr, y_tr)
+print('\n[LogReg Accuracy]')
+print('  Train:', round(accuracy_score(y_tr, pipeline.predict(X_tr)), 4))
+print('  Valid:', round(accuracy_score(y_val, pipeline.predict(X_val)), 4))
+
+# ================================================================
+# 4’. 8:2 ホールドアウト + “Accuracy 最大” しきい値探索 + 提出
+# ================================================================
+from sklearn.metrics import accuracy_score
+
+# ----- 8:2 split -----
+X_tr, X_val, y_tr, y_val = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42)
+
+pipeline.fit(X_tr, y_tr)
+
+print('[LogReg 0.5 threshold]')
+print('  Train:', round(accuracy_score(y_tr, pipeline.predict(X_tr)), 4))
+print('  Valid:', round(accuracy_score(y_val, pipeline.predict(X_val)), 4))
+
+# ====== Accuracy を最大化する θ を探す ======
+proba_val = pipeline.predict_proba(X_val)[:, 1]
+
+best_thr, best_acc = 0.5, 0
+for t in np.linspace(0.05, 0.95, 181):           # 0.05 刻み → 必要なら細かく
+    acc = accuracy_score(y_val, (proba_val > t))
+    if acc > best_acc:
+        best_acc, best_thr = acc, t
+
+print(f'\nBest θ (accuracy) = {best_thr:.3f}')
+print(f'  Valid (opt acc)  = {best_acc:.4f}')
+
+# ----- 全データで再学習 -----
+pipeline.fit(X, y)
+
+proba_test = pipeline.predict_proba(X_test_final)[:, 1]
+test_pred  = (proba_test > best_thr).astype(int)
+
+# ----- submission -----
+submission = pd.read_csv(f'{path}/gender_submission.csv')
+submission['Perished'] = test_pred
+out_name = 'submission_optAcc.csv'
+submission.to_csv(out_name, index=False)
+print(f'\n✅ {out_name} を保存しました')
+
+from google.colab import files
+files.download(out_name)
+
